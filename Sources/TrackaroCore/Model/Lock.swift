@@ -32,8 +32,20 @@ public struct LockHolder: Codable, Hashable, Sendable, FetchableRecord, Persista
     public var requestedAt: Date
     public var acquiredAt: Date
     public var heartbeatAt: Date
+    /// Set when the lock was handed over from the queue: the chat must claim it by this time, or it passes on. Nil
+    /// for a lock the chat took itself, which it has noticed by definition, and once the chat has claimed it.
+    public var probationUntil: Date? = nil
 
-    public var expiresAt: Date { heartbeatAt.addingTimeInterval(TimeInterval(ttlSeconds)) }
+    /// Handed over from the queue and not yet claimed by any lock call from its chat. A heartbeat after the grant
+    /// also counts, because a `trackaro-mcp` from 0.3.0 heartbeats without knowing about probation.
+    public var isUnclaimed: Bool { probationUntil != nil && heartbeatAt <= acquiredAt }
+
+    /// The full time to live from the last heartbeat, or the end of probation while the grant is unclaimed.
+    public var expiresAt: Date {
+        let full = heartbeatAt.addingTimeInterval(TimeInterval(ttlSeconds))
+        guard isUnclaimed, let probationUntil else { return full }
+        return min(full, probationUntil)
+    }
 }
 
 /// A chat waiting for a lock. `id` grows, so ordering by it is first come, first served across every resource.
@@ -65,6 +77,16 @@ public enum LockEventKind: String, Codable, CaseIterable, Sendable {
     case expired
     case forceReleased = "force_released"
     case leftQueue = "left_queue"
+    /// The chat that was granted a lock from the queue noticed it, so the lock now lasts its full time to live.
+    case claimed
+    /// Granted from the queue but never claimed within the probation time, so passed to the next chat.
+    case unclaimed
+    /// A kind written by a newer release. Kept so one unknown row never stops a chat's events from being read.
+    case other
+
+    public init(from decoder: any Decoder) throws {
+        self = Self(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .other
+    }
 }
 
 /// One thing that happened to a lock. `targetSessionId` is set when a chat should be told: the one that was just

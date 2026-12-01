@@ -8,7 +8,14 @@ enum Schema {
         migrator.registerMigration("v2-automations", migrate: createAutomations)
         migrator.registerMigration("v3-artifacts-and-restore", migrate: createArtifactsAndRestorePoint)
         migrator.registerMigration("v4-locks", migrate: createLocks)
+        migrator.registerMigration("v5-lock-probation", migrate: addLockProbation)
         return migrator
+    }
+
+    /// A lock handed over from the queue must be claimed by its chat within a short time, or it passes on. Adds one
+    /// nullable column: a 0.3.0 `trackaro-mcp` leaves it empty, which means the hold is not on probation.
+    private static func addLockProbation(_ db: Database) throws {
+        try db.execute(sql: "ALTER TABLE lockHold ADD COLUMN probationUntil DATETIME")
     }
 
     /// Shared-resource locks for chats working in parallel. Only adds tables. `kind` has no CHECK, so new event kinds

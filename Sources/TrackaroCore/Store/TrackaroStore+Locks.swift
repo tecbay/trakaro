@@ -12,6 +12,9 @@ extension TrackaroStore {
     /// How long a lock lasts without a heartbeat, unless the caller asks for another time.
     public static let defaultLockTTL = 900
     public static let lockTTLRange = 60...86_400
+    /// How long a chat has to claim a lock handed to it from the queue. A grant is only pushed to a chat that listens
+    /// to the Trackaro channel, so a chat that never hears of it must not hold the lane for its whole time to live.
+    public static let lockClaimWindow = 120
 
     // MARK: - Reads
 
@@ -91,6 +94,7 @@ extension TrackaroStore {
             let title = Self.trimmed(request.sessionTitle)
             let note = Self.trimmed(request.note)
             if let processId = request.processId { try adopt(db, sessionId: sessionId, processId: processId) }
+            try claim(db, sessionId: sessionId, at: now)
             var table = try LockTable(db)
 
             if var hold = table.holds.first(where: { $0.resource == name && $0.sessionId == sessionId }) {
@@ -137,6 +141,7 @@ extension TrackaroStore {
         return try writer.write { db in
             let now = clock()
             let name = try resolveLockResource(db, resource)
+            try claim(db, sessionId: sessionId, at: now)
             let hold = try requireHolder(db, name, sessionId: sessionId)
             let note = Self.trimmed(resultNote)
             try hold.delete(db)
@@ -152,13 +157,28 @@ extension TrackaroStore {
     public func heartbeatLock(_ resource: String, sessionId: String, processId: Int? = nil) throws -> LockHolder {
         let sessionId = try Self.sessionId(sessionId)
         return try writer.write { db in
+            let now = clock()
             let name = try resolveLockResource(db, resource)
             if let processId { try adopt(db, sessionId: sessionId, processId: processId) }
+            try claim(db, sessionId: sessionId, at: now)
             var hold = try requireHolder(db, name, sessionId: sessionId)
-            hold.heartbeatAt = clock()
+            hold.heartbeatAt = now
             try hold.update(db)
             return hold
         }
+    }
+
+    /// Claims every lock handed to this chat from the queue that it has not claimed yet, so each lasts its full
+    /// time to live. Every lock call from the chat does this; `lock_status` calls it directly. Returns the claimed
+    /// locks. Writes nothing when there is nothing to claim.
+    @discardableResult
+    public func claimLocks(sessionId: String) throws -> [LockHolder] {
+        let sessionId = try Self.sessionId(sessionId)
+        let pending = try writer.read { db in
+            try LockHolder.filter(Column("sessionId") == sessionId && Column("probationUntil") != nil).fetchCount(db) > 0
+        }
+        guard pending else { return [] }
+        return try writer.write { db in try claim(db, sessionId: sessionId, at: clock()) }
     }
 
     /// Stops waiting for a lock. Returns any locks this frees up for others.
@@ -168,6 +188,7 @@ extension TrackaroStore {
         return try writer.write { db in
             let now = clock()
             let name = try resolveLockResource(db, resource)
+            try claim(db, sessionId: sessionId, at: now)
             guard let waiter = try LockWaiter.filter(Column("resource") == name && Column("sessionId") == sessionId).fetchOne(db) else {
                 throw TrackaroError.invalid(field: "resource", message: "This chat is not waiting for \(name).")
             }
@@ -284,14 +305,24 @@ extension TrackaroStore {
             var notes: [String: String?] = [:]
             for hold in try LockHolder.fetchAll(db) where expired(hold) {
                 let timedOut = hold.expiresAt < now
+                try hold.delete(db)
+                notes[hold.resource] = .some(nil)
+                let who = "\(try identifier(db, hold.issueId)) (\(Self.chat(hold.sessionTitle, hold.sessionId)))"
+                if timedOut && hold.isUnclaimed {
+                    // Not addressed to the chat: it showed no sign of hearing the grant, and a 0.3.0 server serving
+                    // it could not read this kind, which would hold up every later event for that chat.
+                    let reason = "Granted \(Self.duration(now.timeIntervalSince(hold.acquiredAt))) ago from the queue and never claimed."
+                    events.append(try logLock(db, .unclaimed, resource: hold.resource, issueId: hold.issueId, sessionId: hold.sessionId,
+                                              title: hold.sessionTitle, note: hold.note, detail: reason, at: now))
+                    try lockComment(db, issueId: hold.issueId, "Lock \(hold.resource) was granted to \(who) but never claimed, so it was passed on. \(reason) Its chat may not receive Trackaro channel events; acquire_lock asks for the lock again.", at: now)
+                    continue
+                }
                 let reason = timedOut
                     ? "No heartbeat for \(Self.duration(now.timeIntervalSince(hold.heartbeatAt)))."
                     : "Its chat's Trackaro connection ended."
-                try hold.delete(db)
                 events.append(try logLock(db, .expired, resource: hold.resource, issueId: hold.issueId, sessionId: hold.sessionId,
                                           title: hold.sessionTitle, note: hold.note, target: hold.sessionId, detail: reason, at: now))
-                try lockComment(db, issueId: hold.issueId, "Lock \(hold.resource) expired for \(try identifier(db, hold.issueId)) (\(Self.chat(hold.sessionTitle, hold.sessionId))). \(reason)", at: now)
-                notes[hold.resource] = .some(nil)
+                try lockComment(db, issueId: hold.issueId, "Lock \(hold.resource) expired for \(who). \(reason)", at: now)
             }
             for waiter in try LockWaiter.order(Column("id")).fetchAll(db) where gone(waiter) {
                 try removeWaiter(db, waiter, reason: "Its chat's Trackaro connection ended.", at: now)
@@ -327,7 +358,8 @@ extension TrackaroStore {
             let hold = LockHolder(
                 resource: waiter.resource, issueId: waiter.issueId, sessionId: waiter.sessionId, sessionTitle: waiter.sessionTitle,
                 note: waiter.note, processId: waiter.processId, ttlSeconds: waiter.ttlSeconds, requestedAt: waiter.enqueuedAt,
-                acquiredAt: now, heartbeatAt: now
+                acquiredAt: now, heartbeatAt: now,
+                probationUntil: now.addingTimeInterval(TimeInterval(min(Self.lockClaimWindow, waiter.ttlSeconds)))
             )
             try hold.insert(db)
             table.holds.append(hold)
@@ -359,6 +391,27 @@ extension TrackaroStore {
         try lockComment(db, issueId: waiter.issueId, "\(try identifier(db, waiter.issueId)) (\(Self.chat(waiter.sessionTitle, waiter.sessionId))) stopped waiting for lock \(waiter.resource).\(why)", at: now)
     }
 
+    /// Ends probation for this chat's handed-over locks: the chat made a lock call, so it knows. The full time to live
+    /// starts now. Logs and comments only for grants still unclaimed; one already heartbeated by a 0.3.0 server is
+    /// just tidied.
+    @discardableResult
+    private func claim(_ db: Database, sessionId: String, at now: Date) throws -> [LockHolder] {
+        var claimed: [LockHolder] = []
+        for var hold in try LockHolder.filter(Column("sessionId") == sessionId && Column("probationUntil") != nil).fetchAll(db) {
+            let wasUnclaimed = hold.isUnclaimed
+            hold.probationUntil = nil
+            hold.heartbeatAt = max(hold.heartbeatAt, now)
+            try hold.update(db)
+            claimed.append(hold)
+            guard wasUnclaimed else { continue }
+            let after = Self.duration(now.timeIntervalSince(hold.acquiredAt))
+            try logLock(db, .claimed, resource: hold.resource, issueId: hold.issueId, sessionId: sessionId, title: hold.sessionTitle,
+                        note: hold.note, detail: "Claimed \(after) after it was granted.", at: now)
+            try lockComment(db, issueId: hold.issueId, "Lock \(hold.resource) claimed by \(try describe(db, hold)) \(after) after it was granted.", at: now)
+        }
+        return claimed
+    }
+
     private func adopt(_ db: Database, sessionId: String, processId: Int) throws {
         try db.execute(sql: "UPDATE lockHold SET processId = ? WHERE sessionId = ? AND processId IS NOT ?", arguments: [processId, sessionId, processId])
         try db.execute(sql: "UPDATE lockQueue SET processId = ? WHERE sessionId = ? AND processId IS NOT ?", arguments: [processId, sessionId, processId])
@@ -371,6 +424,10 @@ extension TrackaroStore {
         if let waiter = try LockWaiter.filter(Column("resource") == name && Column("sessionId") == sessionId).fetchOne(db),
            case let .queued(_, position, _) = try LockTable(db).queued(waiter) {
             throw TrackaroError.conflict(message: "Only the holder can do that. This chat is still waiting for \(name), at position \(position).\(heldBy) Call leave_queue to stop waiting.", candidates: [])
+        }
+        let last = try LockEvent.filter(Column("resource") == name && Column("sessionId") == sessionId).order(Column("id").desc).fetchOne(db)
+        if last?.kind == .unclaimed {
+            throw TrackaroError.invalid(field: "resource", message: "This chat does not hold \(name). It was granted to this chat from the queue but not claimed within \(Self.duration(TimeInterval(Self.lockClaimWindow))), so it was passed on.\(heldBy) Call acquire_lock to ask again.")
         }
         if hold != nil {
             throw TrackaroError.conflict(message: "Only the holder can do that.\(heldBy)", candidates: [])

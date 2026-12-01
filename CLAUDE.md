@@ -73,6 +73,9 @@ In zsh, `log` is a shell builtin. Read the app's logs with `/usr/bin/log stream 
 - **Locks are one transaction each.** `TrackaroStore+Locks` takes, queues, hands over and expires locks inside a write
   transaction, which SQLite makes exclusive across processes. Events a chat must hear carry `targetSessionId`, and a
   server reads only its own chat's. Lock comments come from the system member "Locks" so they never ping agents.
+  Never promise a chat it will be told: Claude Code never says whether it listens to the channel, so a lock handed
+  over from the queue is on probation (`lockClaimWindow`) until a lock call from its chat claims it. New event kinds
+  that a 0.3.0 server might read must not carry `targetSessionId`, because it cannot decode them.
 - **Two processes, one file.** The app and `trackaro-mcp` share the database in WAL mode with a busy timeout. The
   app notices other writers by polling `latestChangeSeq()`. Never cache data across that boundary.
 

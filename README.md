@@ -205,8 +205,9 @@ What makes them pleasant for an agent:
   it formatted, and edit it with a toolbar and a live preview.
 - **Project artifacts:** Claude saves specs, reports, HTML pages, images and PDFs to a project, and you browse them in
   the app. HTML shows with its scripts off and nothing loaded from the network.
-- **Shared-resource locks:** parallel chats take QA lanes and merge steps one at a time, in order. The next chat is told
-  when it's their turn, and a lock whose chat went quiet or closed is freed. See [locks](docs/locks.md).
+- **Shared-resource locks:** parallel chats take QA lanes and merge steps one at a time, in order. A waiting chat
+  learns it's their turn by checking, or from a channel event if it listens to the channel. A lock whose chat went
+  quiet, closed or never claimed it is freed. See [locks](docs/locks.md).
 - **Backup and restore:** one file with everything in it, plus automatic daily copies.
 - **One-click agent setup:** connect Claude Code, Claude Desktop, Cursor or VS Code from inside the app.
 - **Issues:** sub-issues, labels, relations, comments, estimates, due dates and a full activity history.

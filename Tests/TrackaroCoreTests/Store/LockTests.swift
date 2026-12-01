@@ -309,4 +309,119 @@ struct LockTests {
         #expect(TrackaroStore.duration(12 * 60 + 5) == "12 min")
         #expect(TrackaroStore.duration(2 * 3600 + 5 * 60) == "2 h 5 min")
     }
+
+    // MARK: - Probation for locks handed over from the queue
+
+    /// a holds qa-web, b waits for it with a one-hour time to live, c waits behind b; then a releases.
+    private func handOver(_ setup: Setup) throws -> Int64 {
+        _ = try setup.store.acquireLock(setup.request("qa-web", "a"))
+        _ = try setup.store.acquireLock(setup.request("qa-web", "b", issue: 1, ttl: 3600))
+        _ = try setup.store.acquireLock(setup.request("qa-web", "c", issue: 2))
+        let start = try setup.store.lockEventHead()
+        try setup.store.releaseLock("qa-web", sessionId: "a")
+        return start
+    }
+
+    @Test func aGrantNobodyClaimsPassesToTheNextWaiter() throws {
+        let setup = try setup()
+        let start = try handOver(setup)
+        let granted = try #require(try setup.holder("qa-web"))
+        #expect(granted.sessionId == "b")
+        #expect(granted.isUnclaimed)
+        #expect(granted.expiresAt == granted.acquiredAt.addingTimeInterval(TimeInterval(TrackaroStore.lockClaimWindow)),
+                "probation, not the hour b asked for")
+
+        setup.clock.advance(by: 60)
+        #expect(try setup.store.expireLocks(isProcessAlive: { _ in true }).isEmpty)
+        #expect(try setup.holder("qa-web")?.sessionId == "b")
+
+        setup.clock.advance(by: 61)
+        let events = try setup.store.expireLocks(isProcessAlive: { _ in true })
+        #expect(events.map(\.kind) == [.unclaimed])
+        #expect(events.first?.targetSessionId == nil, "not addressed to a chat that showed no sign of listening")
+        #expect(try setup.holder("qa-web")?.sessionId == "c")
+        #expect(try setup.holder("qa-web")?.isUnclaimed == true, "the next waiter is on probation too")
+
+        let history = try setup.store.lockHistory(resource: "qa-web").map(\.kind)
+        #expect(history.contains(.unclaimed))
+        #expect(!history.contains(.expired), "the history says never claimed, not a generic expiry")
+        #expect(try setup.store.lockEvents(after: start, for: "b").map(\.kind) == [.granted])
+        let comments = try setup.store.comments(on: setup.issues[1].identifier).map(\.body)
+        #expect(comments.contains { $0.contains("never claimed") })
+
+        do {
+            try setup.store.heartbeatLock("qa-web", sessionId: "b")
+            Issue.record("Expected a refusal")
+        } catch let TrackaroError.invalid(_, message) {
+            #expect(message.contains("not claimed within 2 min"))
+        }
+    }
+
+    @Test func aHeartbeatClaimsTheGrantForItsFullTimeToLive() throws {
+        let setup = try setup()
+        _ = try handOver(setup)
+        setup.clock.advance(by: 90)
+        let claimed = try setup.store.heartbeatLock("qa-web", sessionId: "b")
+        #expect(!claimed.isUnclaimed)
+        #expect(claimed.probationUntil == nil)
+        #expect(claimed.expiresAt == setup.clock.now().addingTimeInterval(3600))
+
+        setup.clock.advance(by: 3000)
+        #expect(try setup.store.expireLocks(isProcessAlive: { _ in true }).isEmpty, "the requested hour applies once claimed")
+        #expect(try setup.holder("qa-web")?.sessionId == "b")
+        #expect(try setup.store.lockHistory(resource: "qa-web").map(\.kind).filter { $0 == .claimed }.count == 1)
+    }
+
+    @Test func anyLockCallFromTheChatClaimsIt() throws {
+        let setup = try setup()
+        _ = try handOver(setup)
+        setup.clock.advance(by: 30)
+        _ = try setup.store.acquireLock(setup.request("merge mobicart-be", "b", issue: 1))
+        #expect(try setup.holder("qa-web")?.isUnclaimed == false)
+
+        // lock_status calls claimLocks; it writes nothing when there is nothing to claim.
+        try setup.store.releaseLock("qa-web", sessionId: "b")
+        let head = try setup.store.lockEventHead()
+        #expect(try setup.store.claimLocks(sessionId: "c").map(\.resource) == ["qa-web"])
+        #expect(try setup.store.claimLocks(sessionId: "c").isEmpty)
+        #expect(try setup.store.lockHistory(resource: "qa-web").first?.kind == .claimed)
+        #expect(try setup.store.lockEventHead() == head + 1)
+    }
+
+    @Test func aLockTakenDirectlyIsNotOnProbation() throws {
+        let setup = try setup()
+        let hold = try #require({ () throws -> LockHolder? in
+            if case let .granted(hold) = try setup.store.acquireLock(setup.request("qa-web", "a")) { return hold }
+            return nil
+        }())
+        #expect(hold.probationUntil == nil)
+        #expect(!hold.isUnclaimed)
+        setup.clock.advance(by: 600)
+        #expect(try setup.store.expireLocks(isProcessAlive: { _ in true }).isEmpty)
+        #expect(try setup.holder("qa-web")?.sessionId == "a")
+    }
+
+    @Test func aHeartbeatFromAnOlderServerAlsoClaims() throws {
+        let setup = try setup()
+        _ = try handOver(setup)
+        setup.clock.advance(by: 30)
+        // A 0.3.0 trackaro-mcp updates heartbeatAt and knows nothing of probationUntil.
+        try setup.store.writer.write { db in
+            try db.execute(sql: "UPDATE lockHold SET heartbeatAt = ? WHERE sessionId = 'b'", arguments: [setup.clock.now()])
+        }
+        setup.clock.advance(by: 600)
+        #expect(try setup.store.expireLocks(isProcessAlive: { _ in true }).isEmpty)
+        #expect(try setup.holder("qa-web")?.sessionId == "b")
+    }
+
+    @Test func anEventKindFromANewerReleaseDoesNotStopAChatsEvents() throws {
+        let setup = try setup()
+        _ = try handOver(setup)
+        try setup.store.writer.write { db in
+            try db.execute(sql: """
+                INSERT INTO lockEvent (resource, kind, issueId, sessionId, targetSessionId, at) VALUES ('qa-web', 'someday', ?, 'b', 'b', ?)
+                """, arguments: [setup.issues[1].id, setup.clock.now()])
+        }
+        #expect(try setup.store.lockEvents(after: 0, for: "b").map(\.kind) == [.granted, .other])
+    }
 }

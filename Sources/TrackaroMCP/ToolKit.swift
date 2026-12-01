@@ -13,6 +13,10 @@ struct ToolContext: Sendable {
     var sessionId: String = ""
     /// This server's process, recorded with locks so a chat that has gone away frees them.
     var processId: Int?
+    /// This server runs as a Claude Code channel and pushes lock events. Whether the session listens is unknown:
+    /// Claude Code does not tell the server, and the desktop app never loads channels.
+    var channel = false
+    var readOnly = false
 }
 
 struct ToolDefinition: Sendable {

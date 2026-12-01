@@ -3,8 +3,10 @@ import MCP
 import TrackaroCore
 
 /// Shared-resource locks for chats working in parallel: QA lanes, a repository's merge step. Trackaro owns them, so
-/// taking a lock is atomic, waiters are served in order and told when it is their turn, and a lock whose chat went
-/// quiet or closed is freed. Each tool acts for this chat unless `session_id` names another.
+/// taking a lock is atomic, waiters are served in order, and a lock whose chat went quiet or closed is freed. A
+/// waiter is told its turn came only if its session listens to the Trackaro channel, so a lock handed over from the
+/// queue must be claimed by a lock call within `lockClaimWindow`. Each tool acts for this chat unless `session_id`
+/// names another, and every call from a chat claims the locks handed to it.
 enum LockTools {
     static var all: [ToolDefinition] {
         [acquireLock, releaseLock, heartbeatLock, lockStatus, leaveQueue, releaseAllForSession]
@@ -17,9 +19,11 @@ enum LockTools {
         title: "Acquire lock",
         description: """
             Take a shared resource, such as qa-web or "merge mobicart-be", before using it. Returns status "granted" when \
-            it is yours now, or "queued" with your position and who holds it. When queued, do not use the resource: \
-            this chat is told when it becomes yours. Asking again returns where you stand. While holding it, call \
-            heartbeat_lock at least every few minutes, and release_lock when done.
+            it is yours now, or "queued" with your position and who holds it. When queued, do not use the resource, \
+            and call this again or lock_status about once a minute until it is yours: a channel event about the grant \
+            arrives only if this session listens to the Trackaro channel. A lock handed over from the queue passes on \
+            if this chat makes no lock call within 2 min of the grant. While holding it, call heartbeat_lock at least \
+            every few minutes, and release_lock when done.
             """,
         inputSchema: JSONSchema.object([
             "resource": JSONSchema.string("Lock name. lock_status lists them."),
@@ -54,7 +58,7 @@ enum LockTools {
             object.set("task", try identifier(waiter.issueId, context))
             object.set("position", position)
             object.set("held_by", .array(try blockedBy.map { try holder($0, context, now: now).value }))
-            object.set("next", "Do not use the resource yet. This chat is told when the lock is granted; leave_queue stops waiting.")
+            object.set("next", queuedAdvice(channel: context.channel))
         }
         return object.value
     }
@@ -62,7 +66,7 @@ enum LockTools {
     static let releaseLock = ToolDefinition(
         name: "release_lock",
         title: "Release lock",
-        description: "Let go of a lock this chat holds. The next chat in the queue gets it and is told, along with your result note.",
+        description: "Let go of a lock this chat holds. The next chat in the queue gets it, with your result note.",
         inputSchema: JSONSchema.object([
             "resource": JSONSchema.string("Lock name."),
             "result_note": JSONSchema.string("How it went, such as \"QA passed on build 412\". Passed to whoever is next."),
@@ -100,12 +104,17 @@ enum LockTools {
     static let lockStatus = ToolDefinition(
         name: "lock_status",
         title: "Lock status",
-        description: "Who holds each lock, who is waiting in order, and for how long. Entries for this chat say \"you\": true.",
+        description: """
+            Who holds each lock, who is waiting in order, and for how long. Entries for this chat say "you": true. \
+            A holder with "claimed": false was handed the lock from the queue and has not made a lock call since. \
+            Calling this claims any lock handed to this chat.
+            """,
         inputSchema: JSONSchema.object([
             "resource": JSONSchema.string("One lock. Omit for every lock."),
         ]),
         readOnly: true
     ) { context, arguments in
+        if !context.readOnly, !context.sessionId.isEmpty { try context.store.claimLocks(sessionId: context.sessionId) }
         let now = Date()
         let states = try context.store.lockStates(resource: try arguments.string("resource"))
         return ["locks": .array(try states.map { state in
@@ -187,7 +196,8 @@ enum LockTools {
             let minutes = (ttl?.ttlSeconds ?? TrackaroStore.defaultLockTTL) / 60
             var lines = ["Lock \(event.resource) is now held by this chat, for \(task)."]
             if let note = event.detail { lines.append("The previous holder's result note: “\(note)”") }
-            lines.append("Call heartbeat_lock during long work (it expires after \(minutes) min without one) and release_lock with a result note when done.")
+            lines.append("Make a lock call such as heartbeat_lock within \(TrackaroStore.duration(TimeInterval(TrackaroStore.lockClaimWindow))) to claim it, or it passes to the next chat.")
+            lines.append("Then call heartbeat_lock during long work (it expires after \(minutes) min without one) and release_lock with a result note when done.")
             content = lines.joined(separator: " ")
         case .expired:
             meta["kind"] = "lock_expired"
@@ -195,13 +205,23 @@ enum LockTools {
         case .forceReleased:
             meta["kind"] = "lock_force_released"
             content = "Lock \(event.resource) was taken back from this chat (\(task)). \(event.detail ?? "") Another chat may hold it now; acquire_lock asks for it again."
-        case .acquired, .queued, .released, .leftQueue:
+        case .acquired, .queued, .released, .leftQueue, .claimed, .unclaimed, .other:
             return nil
         }
         return (content, meta)
     }
 
     // MARK: - Helpers
+
+    /// What a queued chat should do. The server knows whether it can push events at all, but not whether the
+    /// session listens, because Claude Code does not say; so with a channel the advice covers both cases.
+    static func queuedAdvice(channel: Bool) -> String {
+        let window = TrackaroStore.duration(TimeInterval(TrackaroStore.lockClaimWindow))
+        let told = channel
+            ? "This chat gets a channel event when the lock is granted only if this session listens to the Trackaro channel (the Claude desktop app and sessions started without --dangerously-load-development-channels do not), and Trackaro cannot tell which. If no event arrives, call lock_status or acquire_lock about once a minute."
+            : "This connection cannot push events, so this chat is not told when the lock is granted: call lock_status or acquire_lock about once a minute."
+        return "Do not use the resource yet. \(told) A lock granted from the queue passes to the next chat if this chat makes no lock call within \(window). leave_queue stops waiting."
+    }
 
     private static func sessionId(_ arguments: Arguments, _ context: ToolContext) throws -> String {
         try arguments.string("session_id") ?? context.sessionId
@@ -229,6 +249,10 @@ enum LockTools {
         }
         object.set("last_heartbeat", "\(TrackaroStore.duration(now.timeIntervalSince(hold.heartbeatAt))) ago")
         object.set("expires_in", TrackaroStore.duration(hold.expiresAt.timeIntervalSince(now)))
+        if hold.isUnclaimed {
+            object.set("claimed", false)
+            object.set("stalled", "Granted from the queue \(TrackaroStore.duration(now.timeIntervalSince(hold.acquiredAt))) ago; its chat has made no lock call since. It passes to the next chat in \(TrackaroStore.duration(hold.expiresAt.timeIntervalSince(now))) unless it does.")
+        }
         if hold.sessionId == context.sessionId { object.set("you", true) }
         return object
     }

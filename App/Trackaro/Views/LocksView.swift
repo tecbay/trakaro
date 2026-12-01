@@ -8,7 +8,7 @@ struct LocksPage: View {
 
     var body: some View {
         @Bindable var model = model
-        TimelineView(.periodic(from: .now, by: 15)) { context in
+        TimelineView(.periodic(from: .now, by: model.lockStates.contains { $0.holder?.isUnclaimed == true } ? 5 : 15)) { context in
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     header
@@ -136,8 +136,22 @@ private struct LockCard: View {
             if let note = holder.note {
                 Text(note).font(.caption).foregroundStyle(.secondary)
             }
+            if holder.isUnclaimed {
+                Label(stalled(holder), systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(Color(nsColor: Theme.high))
+                    .help("A lock handed over from the queue must be claimed by a lock call from its chat. Chats that don't listen to the Trackaro channel, such as those in the Claude desktop app, only find out by checking.")
+            }
         }
         .padding(.leading, 26)
+    }
+
+    /// A grant from the queue that its chat has not acted on, which usually means the chat never heard about it.
+    private func stalled(_ holder: LockHolder) -> String {
+        let since = TrackaroStore.duration(now.timeIntervalSince(holder.acquiredAt))
+        let left = holder.expiresAt.timeIntervalSince(now)
+        let next = left > 0 ? "passes to the next chat in \(TrackaroStore.duration(left))" : "passing to the next chat"
+        return "Granted \(since) ago, not claimed: its chat has made no lock call since. Unless it does, the lock \(next)."
     }
 
     private func timing(_ holder: LockHolder) -> String {

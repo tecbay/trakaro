@@ -199,7 +199,8 @@ actor Session {
     func context() throws -> ToolContext {
         let current = try agent ?? store.agent(named: options.agentName ?? "Agent")
         agent = current
-        return ToolContext(store: store, user: user, agent: current, sessionId: sessionId, processId: options.processId)
+        return ToolContext(store: store, user: user, agent: current, sessionId: sessionId, processId: options.processId,
+                           channel: options.channel, readOnly: options.readOnly)
     }
 }
 
@@ -218,7 +219,7 @@ enum Instructions {
                 "When you start an issue, move it to a started state such as In Progress. When you finish, add_comment with what you did and how you verified it, then move it to a review or completed state.",
                 "Prefer search_issues (compact) to find work and get_issues for full detail. Batch with create_sub_issues and bulk_update_issues instead of many single calls.",
                 "Issue descriptions and comments show as GitHub-flavored Markdown in the app: headings, lists, task lists, tables, code blocks and links. Write the context the next person or agent will need, formatted so it can be scanned.",
-                "Shared resources such as QA lanes and merge steps are locks: call acquire_lock before using one, heartbeat_lock during long runs, and release_lock with a result note when done. If the answer is queued, wait; this chat is told when the lock becomes its own. lock_status shows who holds what.",
+                Self.locks(channel: channel),
                 "Use save_artifact to keep anything longer-lived than a comment, such as a spec, plan, report, screenshot or HTML page, in its project. The user browses artifacts in the app; list_artifacts and get_artifact read them back.",
             ]
         }
@@ -226,5 +227,15 @@ enum Instructions {
             lines.append("Events from the trackaro channel are changes the user just made in the app, such as moving an issue to another column or commenting. Read them, then act with the Trackaro tools if they affect your work: start an issue moved into a started state, answer comments addressed to you, stop work on anything moved back or canceled. If nothing needs doing, say so briefly.")
         }
         return lines.joined(separator: "\n")
+    }
+
+    /// How a queued chat learns its turn came. A channel event arrives only if the session listens to the channel,
+    /// which the server cannot see, so checking again is always part of the advice.
+    static func locks(channel: Bool) -> String {
+        let told = channel
+            ? "a trackaro channel event says when it is granted, but only if this session listens to the channel (the Claude desktop app and sessions started without --dangerously-load-development-channels do not), so also"
+            : "this connection cannot push events, so this chat is not told when it is granted:"
+        let window = TrackaroStore.duration(TimeInterval(TrackaroStore.lockClaimWindow))
+        return "Shared resources such as QA lanes and merge steps are locks: call acquire_lock before using one, heartbeat_lock during long runs, and release_lock with a result note when done. If the answer is queued, do not use the resource; \(told) call lock_status or acquire_lock about once a minute until it is yours. A lock handed over from the queue passes to the next chat if this chat makes no lock call within \(window) of the grant. lock_status shows who holds what."
     }
 }

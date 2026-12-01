@@ -71,6 +71,12 @@ Every non-read-only server runs `expireLocks()` every `lockSweepInterval` (5 s).
 reads `lockEvents(after:for: sessionId)` and pushes each one through `LockTools.message(for:store:)` with
 `meta.kind` `lock_granted`, `lock_expired` or `lock_force_released`. Only events addressed to this session are read.
 
+Claude Code never tells a server whether the session listens to the channel (the desktop app never does), so tool
+text never promises a wake-up. `LockTools.queuedAdvice(channel:)` and `Instructions.locks(channel:)` tell a queued
+chat to call `lock_status` or `acquire_lock` about once a minute; `ToolContext.channel` only says whether this server
+can push at all. `lock_status` claims this chat's handed-over locks (unless read-only) and marks a holder that has
+not claimed with `claimed: false` and a `stalled` sentence.
+
 ## Agent pings
 
 - `AgentFeed` (`AgentFeed.swift`) turns `store.feed` events into lines such as
